@@ -7,6 +7,7 @@ from src.database.repository import Office
 from src.exceptions import BookingDurationNotAllowed
 from src.exceptions import BookingInPast
 from src.exceptions import BookingTooFarAhead
+from src.exceptions import ClientError
 from src.exceptions import InvalidBookingWindow
 from src.exceptions import OutsideWorkingHours
 from src.exceptions import SlotNotAligned
@@ -58,7 +59,14 @@ class BookingRules:
 
         return slots
 
-    def validate(
+    def validate(self, starts_at: datetime, ends_at: datetime, *, now: datetime | None = None) -> None:
+        try:
+            self._validate(starts_at, ends_at, now=now)
+        except ClientError as exc:
+            local = starts_at.astimezone(self._office.zone)
+            raise type(exc)(message=f'{local:%d.%m.%Y %H:%M} ({self._office.timezone}): {exc.message}') from exc
+
+    def _validate(
         self,
         starts_at: datetime,
         ends_at: datetime,
@@ -77,7 +85,7 @@ class BookingRules:
         horizon = now + timedelta(days=self._office.booking_horizon_days)
         if starts_at > horizon:
             raise BookingTooFarAhead(
-                message=f'This office allows booking at most {self._office.booking_horizon_days} days ahead'
+                message=f'Офис разрешает бронирование не более чем на {self._office.booking_horizon_days} дней вперёд.'
             )
 
         self._validate_duration(starts_at, ends_at)
@@ -91,7 +99,7 @@ class BookingRules:
         if minutes < office.min_booking_minutes or minutes > office.max_booking_minutes:
             raise BookingDurationNotAllowed(
                 message=(
-                    f'Booking must last between {office.min_booking_minutes} and {office.max_booking_minutes} minutes'
+                    f'Длительность встречи должна быть от {office.min_booking_minutes} до {office.max_booking_minutes} минут.'
                 )
             )
 
@@ -100,18 +108,18 @@ class BookingRules:
         local_end = self.to_local(ends_at)
 
         if local_start.date() != local_end.date():
-            raise OutsideWorkingHours(message='A booking cannot span more than one day')
+            raise OutsideWorkingHours(message='Встреча должна завершиться в тот же рабочий день.')
 
         window = self.working_window(local_start.date())
         if window is None:
-            raise OutsideWorkingHours(message='The office is closed on this day')
+            raise OutsideWorkingHours(message='Офис закрыт в этот день.')
 
         opens, closes = window
         if local_start < opens or local_end > closes:
             raise OutsideWorkingHours(
                 message=(
-                    f'The office is open from {self._office.opens_at:%H:%M} '
-                    f'to {self._office.closes_at:%H:%M} local time'
+                    f'Офис работает с {self._office.opens_at:%H:%M} '  # noqa: RUF001
+                    f'до {self._office.closes_at:%H:%M} по местному времени.'
                 )
             )
 
@@ -125,7 +133,7 @@ class BookingRules:
         local_start = self.to_local(starts_at)
         window = self.working_window(local_start.date())
         if window is None:
-            raise OutsideWorkingHours(message='The office is closed on this day')
+            raise OutsideWorkingHours(message='Офис закрыт в этот день.')
 
         opens, _ = window
         slot = timedelta(minutes=self._office.slot_minutes)
@@ -134,5 +142,5 @@ class BookingRules:
             offset = self.to_local(edge) - opens
             if offset % slot:
                 raise SlotNotAligned(
-                    message=f'Booking must start and end on a {self._office.slot_minutes}-minute boundary'
+                    message=f'Начало и окончание встречи должны совпадать с сеткой слотов по {self._office.slot_minutes} минут.'  # noqa: RUF001
                 )

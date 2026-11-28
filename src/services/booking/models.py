@@ -5,6 +5,7 @@ from uuid import UUID
 from pydantic import BaseModel
 from pydantic import EmailStr
 from pydantic import Field
+from pydantic import model_validator
 
 from src.database.enums import RecurrenceFrequency
 from src.database.repository import Booking
@@ -20,6 +21,12 @@ class RecurrenceDraft(BaseModel):
     byweekday: list[int] | None = None
     until: datetime | None = None
     count: int | None = Field(default=None, ge=2)
+
+    @model_validator(mode='after')
+    def validate_end(self) -> 'RecurrenceDraft':
+        if self.count is not None and self.until is not None:
+            raise ValueError('Укажите либо число повторений, либо дату окончания серии.')
+        return self
 
 
 class BookingDraft(BaseModel):

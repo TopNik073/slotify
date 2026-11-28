@@ -15,6 +15,7 @@ from src.database.repository import BookingParticipantRepository
 from src.database.repository import User
 from src.database.repository import UserRepository
 from src.exceptions import AccountDisabled
+from src.exceptions import GoogleAuthFailed
 from src.exceptions import GoogleStateMismatch
 from src.integrations.google import GoogleAuthClient
 from src.integrations.google import GoogleUserInfo
@@ -102,6 +103,8 @@ class GoogleAuthService:
 
         tokens = await self._auth.exchange_code(code)
         user_info = await self._auth.fetch_user_info(tokens.access_token)
+        if not user_info.email_verified:
+            raise GoogleAuthFailed(message='Google не подтвердил адрес электронной почты.')
 
         user = await self._resolve_user(user_info)
         if user.status is UserStatus.disabled:
@@ -120,6 +123,8 @@ class GoogleAuthService:
         added this address to a booking. Adopting the placeholder rather than failing on the
         unique email is the whole reason invitations can precede registration.
         """
+        if not user_info.email_verified:
+            raise GoogleAuthFailed(message='Google не подтвердил адрес электронной почты.')
         existing = await self._users.get_by_google_sub(user_info.sub)
         if existing is not None:
             if existing.status is UserStatus.disabled:
@@ -166,8 +171,10 @@ class GoogleAuthService:
         Google already verified the address, so a second factor over the same mailbox would add
         friction without adding assurance.
         """
-        access_token, access_exp = self._jwt.get_access_token(user_id=user.identifier)
-        refresh_token, refresh_exp = self._jwt.get_refresh_token(user_id=user.identifier)
+        access_token, access_exp = self._jwt.get_access_token(user_id=user.identifier, auth_version=user.auth_version)
+        refresh_token, refresh_exp = self._jwt.get_refresh_token(
+            user_id=user.identifier, auth_version=user.auth_version
+        )
 
         return JWTTokens(
             access=JWTToken(token=access_token, expires_at=access_exp),

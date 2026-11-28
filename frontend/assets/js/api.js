@@ -197,8 +197,8 @@ export const api = {
     create: (payload) => request('/bookings/', { method: 'POST', body: payload }),
     list: (query) => request('/bookings/', { query }),
     get: (id) => request(`/bookings/${id}`),
-    reschedule: (id, startsAt, endsAt) =>
-      request(`/bookings/${id}`, { method: 'PATCH', body: { startsAt, endsAt } }),
+    reschedule: (id, payload) => request(`/bookings/${id}`, { method: 'PATCH', body: payload }),
+    rescheduleOptions: (id, query) => request(`/bookings/${id}/reschedule-options`, { query }),
     cancel: (id, wholeSeries = false) =>
       request(`/bookings/${id}`, { method: 'DELETE', query: { wholeSeries } }),
     respond: (id, response) =>

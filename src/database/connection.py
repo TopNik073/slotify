@@ -9,6 +9,7 @@ from src.core.config import config
 engine = create_async_engine(
     config.POSTGRES_URL,
     echo=bool(config.DEBUG and config.SQLALCHEMY_ECHO),
+    hide_parameters=True,
     future=True,
 )
 
@@ -22,6 +23,7 @@ AsyncSessionLocal = async_sessionmaker(
 
 
 async def get_session() -> AsyncGenerator[AsyncSession]:
+    """Use function-scoped Depends so commit completes before sending the HTTP response."""
     async with AsyncSessionLocal() as session:
         try:
             yield session

@@ -26,6 +26,7 @@ class JWTHandler:
         user_id: UUID,
         token_type: TokenType,
         lifetime_seconds: int,
+        auth_version: int = 0,
     ) -> tuple[str, datetime]:
         issued_at = datetime.now(UTC)
         expires_at = issued_at + timedelta(seconds=lifetime_seconds)
@@ -35,16 +36,17 @@ class JWTHandler:
             'type': token_type,
             'iat': int(issued_at.timestamp()),
             'exp': int(expires_at.timestamp()),
+            'ver': auth_version,
         }
         token = jwt.encode(payload, self._secret, algorithm=self._algorithm)
 
         return token, expires_at
 
-    def get_access_token(self, user_id: UUID) -> tuple[str, datetime]:
-        return self._create_token(user_id, 'access', config.ACCESS_TOKEN_EXP)
+    def get_access_token(self, user_id: UUID, auth_version: int = 0) -> tuple[str, datetime]:
+        return self._create_token(user_id, 'access', config.ACCESS_TOKEN_EXP, auth_version)
 
-    def get_refresh_token(self, user_id: UUID) -> tuple[str, datetime]:
-        return self._create_token(user_id, 'refresh', config.REFRESH_TOKEN_EXP)
+    def get_refresh_token(self, user_id: UUID, auth_version: int = 0) -> tuple[str, datetime]:
+        return self._create_token(user_id, 'refresh', config.REFRESH_TOKEN_EXP, auth_version)
 
     def decode_token(self, token: str) -> dict[str, Any]:
         """

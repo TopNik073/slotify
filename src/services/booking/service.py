@@ -1,16 +1,17 @@
 from datetime import UTC
 from datetime import date
 from datetime import datetime
-from datetime import timedelta
 from typing import Annotated
 from urllib.parse import urlencode
 from uuid import UUID
 
 from fastapi import Depends
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import config
 from src.core.logger import get_logger
+from src.database.connection import get_session
 from src.database.enums import BookingStatus
 from src.database.enums import ParticipantResponse
 from src.database.enums import UserStatus
@@ -30,6 +31,7 @@ from src.database.repository import User
 from src.database.repository import UserRepository
 from src.database.repository.postgres.booking_equipment import BookingEquipmentRepository
 from src.exceptions import BookingConflict
+from src.exceptions import ClientError
 from src.exceptions import EquipmentNotMovable
 from src.exceptions import NotFound
 from src.exceptions import NothingToBook
@@ -76,6 +78,7 @@ class BookingService:
         access_service: Annotated[AccessService, Depends(AccessService)],
         calendar_service: Annotated[CalendarService, Depends(CalendarService)],
         email_service: Annotated[YandexSESService, Depends(YandexSESService)],
+        session: Annotated[AsyncSession, Depends(get_session, scope='function')],
     ):
         self._offices = office_repository
         self._rooms = room_repository
@@ -88,6 +91,7 @@ class BookingService:
         self._access = access_service
         self._calendar = calendar_service
         self._email = email_service
+        self._session = session
 
     # --------- AVAILABILITY ---------
     async def get_availability(
@@ -272,6 +276,8 @@ class BookingService:
         ]
 
         created = await self._insert(drafts, equipment, participants)
+        # Publish external effects only after room/equipment reservations are durable.
+        await self._session.commit()
 
         event_id = await self._publish_to_calendar(
             organizer=organizer,
@@ -298,7 +304,7 @@ class BookingService:
                     room=room,
                     equipment=equipment,
                     participants=await self._participants.list_for_bookings([booking.identifier]),
-                    calendar_synced=event_id is not None,
+                    calendar_synced=booking.calendar_sync_ok is True,
                 )
                 for booking in created
             ],
@@ -365,8 +371,9 @@ class BookingService:
         updated: list[Booking] = []
         for booking in bookings:
             booking.google_event_id = event_id
+            booking.calendar_sync_ok = True
             booking.google_calendar_id = calendar_id
-            updated.append(await self._bookings.update(booking))
+            updated.append(await self._bookings.save_calendar_state(booking))
 
         return updated
 
@@ -426,75 +433,205 @@ class BookingService:
                 room=rooms.get(booking.room_id) if booking.room_id else None,
                 equipment=equipment_by_booking.get(booking.identifier, []),
                 participants=participants_by_booking.get(booking.identifier, []),
-                calendar_synced=booking.google_event_id is not None,
+                calendar_synced=(
+                    booking.calendar_sync_ok
+                    if booking.calendar_sync_ok is not None
+                    else booking.google_event_id is not None
+                ),
             )
             for booking in bookings
         ]
 
     # --------- MODIFY ---------
-    async def reschedule(
+    @staticmethod
+    def _ensure_future(booking: Booking) -> None:
+        if booking.status is not BookingStatus.active:
+            raise ClientError(message='Встреча уже отменена.', code='booking_cancelled')
+        if booking.starts_at <= datetime.now(UTC):
+            raise ClientError(message='Начавшуюся или прошедшую встречу изменить нельзя.', code='booking_in_past')
+
+    async def reschedule_options(
+        self, user: User, booking_id: UUID, starts_at: datetime, ends_at: datetime, room_id: UUID | None = None
+    ) -> dict:
+        booking = await self._require_booking(booking_id)
+        self._access.ensure_can_modify_booking(user, booking)
+        self._ensure_future(booking)
+        office = await self._require_office(booking.office_id)
+        BookingRules(office).validate(starts_at, ends_at)
+        rooms = await self._rooms.list_rooms(office_id=booking.office_id)
+        occupied = await self._bookings.list_in_range(starts_at, ends_at, office_id=booking.office_id)
+        busy_rooms = {item.room_id for item in occupied if item.identifier != booking.identifier}
+        links = await self._booking_equipment.list_for_bookings([booking.identifier])
+        equipment = await self._equipment.get_by_ids([link.equipment_id for link in links])
+        issues = await self._equipment_issues(
+            equipment, room_id or booking.room_id, starts_at, ends_at, booking.identifier
+        )
+        return {'rooms': [room for room in rooms if room.identifier not in busy_rooms], 'unavailable_equipment': issues}
+
+    async def _equipment_issues(
+        self,
+        equipment: list[Equipment],
+        room_id: UUID | None,
+        starts_at: datetime,
+        ends_at: datetime,
+        booking_id: UUID,
+    ) -> list[dict]:
+        conflicts = await self._booking_equipment.find_conflicts(
+            [item.identifier for item in equipment],
+            starts_at,
+            ends_at,
+            exclude_booking_ids=[booking_id],
+        )
+        busy = {item.equipment_id for item in conflicts}
+        issues = []
+        for item in equipment:
+            reason = (
+                'Оборудование отключено'
+                if not item.is_active
+                else 'Закреплено за другой переговорной'
+                if not item.is_available_in_room(room_id)
+                else 'Занято на выбранное время'
+                if item.identifier in busy
+                else None
+            )
+            if reason:
+                issues.append({'id': item.identifier, 'name': item.name, 'reason': reason})
+        return issues
+
+    async def reschedule(  # noqa: PLR0913
         self,
         user: User,
         booking_id: UUID,
         starts_at: datetime,
         ends_at: datetime,
+        *,
+        room_id: UUID | None = None,
+        drop_equipment_ids: list[UUID] | None = None,
     ) -> BookingDetails:
-        booking = await self._require_booking(booking_id)
+        booking = await self._bookings.get_for_update(booking_id)
+        if booking is None:
+            raise NotFound(message='Встреча не найдена.')
         self._access.ensure_can_modify_booking(user, booking)
-
-        if booking.status is not BookingStatus.active:
-            raise NotFound(message='This booking is cancelled')
-
+        self._ensure_future(booking)
         office = await self._require_office(booking.office_id)
         BookingRules(office).validate(starts_at, ends_at)
-
-        room = await self._rooms.get_by_id(booking.room_id) if booking.room_id else None
+        old_room = await self._rooms.get_by_id(booking.room_id) if booking.room_id else None
+        selected_room_id = room_id or booking.room_id
+        room = await self._rooms.get_by_id(selected_room_id) if selected_room_id else None
+        if selected_room_id and (room is None or not room.is_active):
+            raise ResourceInactive(message='Переговорная не найдена или отключена.')
+        if room is not None and room.office_id != booking.office_id:
+            raise ResourceOfficeMismatch
         links = await self._booking_equipment.list_for_bookings([booking.identifier])
-        equipment = await self._equipment.get_by_ids([link.equipment_id for link in links])
-
+        reserved_ids = {link.equipment_id for link in links}
+        dropped = set(drop_equipment_ids or [])
+        if not dropped <= reserved_ids:
+            raise ClientError(message='Можно исключить только оборудование этой встречи.')
+        equipment = await self._equipment.get_by_ids(list(reserved_ids - dropped))
+        if room is None and not equipment:
+            raise NothingToBook
+        issues = await self._equipment_issues(equipment, selected_room_id, starts_at, ends_at, booking.identifier)
+        if issues:
+            names = ', '.join(f'{item["name"]}: {item["reason"]}' for item in issues)
+            local = starts_at.astimezone(office.zone)
+            raise BookingConflict(
+                message=f'{local:%d.%m.%Y %H:%M} ({office.timezone}): {names}. Выберите другое время или исключите это оборудование.'
+            )
         await self._assert_free(room, equipment, [(starts_at, ends_at)], exclude_booking_ids=[booking.identifier])
-
-        booking.starts_at = starts_at
-        booking.ends_at = ends_at
-
+        if (starts_at, ends_at, selected_room_id) == (
+            booking.starts_at,
+            booking.ends_at,
+            booking.room_id,
+        ) and not dropped:
+            if booking.google_event_id and booking.calendar_sync_ok is False:
+                await self._session.commit()
+                booking.calendar_sync_ok = await self._reschedule_calendar(office, room, equipment, booking, booking)
+                booking = await self._bookings.save_calendar_state(booking)
+            return (await self.build_details([booking]))[0]
+        previous = booking.model_copy(deep=True)
+        history = {
+            'changedAt': datetime.now(UTC).isoformat(),
+            'changedBy': str(user.identifier),
+            'startsAt': booking.starts_at.isoformat(),
+            'endsAt': booking.ends_at.isoformat(),
+            'room': old_room.name if old_room else 'Только оборудование',
+            'newStartsAt': starts_at.isoformat(),
+            'newEndsAt': ends_at.isoformat(),
+            'newRoom': room.name if room else 'Только оборудование',
+            'droppedEquipmentIds': [str(value) for value in dropped],
+        }
+        booking = booking.model_copy(
+            update={
+                'starts_at': starts_at,
+                'ends_at': ends_at,
+                'room_id': selected_room_id,
+                'reschedule_history': [*booking.reschedule_history, history],
+                'calendar_sync_ok': False,
+            }
+        )
         try:
             booking = await self._bookings.update(booking)
-            await self._booking_equipment.sync_window(booking.identifier, starts_at, ends_at)
+            await self._booking_equipment.set_for_booking(
+                booking.identifier,
+                [item.identifier for item in equipment],
+                starts_at=starts_at,
+                ends_at=ends_at,
+            )
+            await self._session.commit()
         except IntegrityError as exc:
-            await logger.awarning('Reschedule rejected by a database constraint', error=str(exc.orig))
-            raise BookingConflict from exc
-
-        await self._update_calendar(user, office, room, equipment, booking)
-
+            local = starts_at.astimezone(office.zone)
+            raise BookingConflict(
+                message=f'{local:%d.%m.%Y %H:%M} ({office.timezone}): переговорную или оборудование уже заняли. Выберите другое время.'
+            ) from exc
+        synced = await self._reschedule_calendar(office, room, equipment, previous, booking)
+        booking.calendar_sync_ok = synced
+        booking = await self._bookings.save_calendar_state(booking)
+        if not synced:
+            await self._notify_reschedule(office, previous, booking, old_room, room)
         return (await self.build_details([booking]))[0]
 
     async def cancel(self, user: User, booking_id: UUID, *, whole_series: bool = False) -> int:
-        """Cancel one booking or every remaining occurrence of its series; returns how many were cancelled."""
-        booking = await self._require_booking(booking_id)
+        booking = await self._bookings.get_for_update(booking_id)
+        if booking is None:
+            raise NotFound(message='Встреча не найдена.')
         self._access.ensure_can_modify_booking(user, booking)
-
+        if booking.status is not BookingStatus.active:
+            if booking.starts_at > datetime.now(UTC) and booking.google_event_id and booking.calendar_sync_ok is False:
+                await self._session.commit()
+                booking.calendar_sync_ok = await self._withdraw_from_calendar(user, booking, whole_series=False)
+                await self._bookings.save_calendar_state(booking)
+            return 0
+        self._ensure_future(booking)
         targets = [booking]
         if whole_series and booking.series_id is not None:
             targets = await self._bookings.list_by_series(booking.series_id, starts_after=datetime.now(UTC))
-            if not any(target.identifier == booking.identifier for target in targets):
-                targets.append(booking)
-
+        targets = [
+            item for item in targets if item.status is BookingStatus.active and item.starts_at > datetime.now(UTC)
+        ]
         cancelled_at = datetime.now(UTC)
         for target in targets:
-            if target.status is not BookingStatus.active:
-                continue
-
             target.status = BookingStatus.cancelled
             target.cancelled_at = cancelled_at
             await self._bookings.update(target)
-
-        await self._booking_equipment.sync_status(
-            [target.identifier for target in targets],
-            BookingStatus.cancelled,
-        )
-
-        await self._withdraw_from_calendar(user, booking, whole_series=whole_series)
-
+        await self._booking_equipment.sync_status([item.identifier for item in targets], BookingStatus.cancelled)
+        await self._session.commit()
+        # Cancel concrete instances, never the master: historical occurrences must survive.
+        for target in targets:
+            synced = await self._withdraw_from_calendar(user, target, whole_series=False)
+            target.calendar_sync_ok = synced
+            await self._bookings.save_calendar_state(target)
+            if not synced:
+                office = await self._require_office(target.office_id)
+                participants = await self._participants.list_for_bookings([target.identifier])
+                for email in dict.fromkeys(item.email for item in participants):
+                    try:
+                        await self._email.send_booking_cancelled_email(
+                            user_email=email,
+                            booking_title=target.title,
+                            when=f'{target.starts_at.astimezone(office.zone):%d.%m.%Y %H:%M} ({office.timezone})',
+                        )
+                    except Exception:
+                        await logger.awarning('Could not send cancellation notice', booking_id=str(target.identifier))
         return len(targets)
 
     async def respond(self, user: User, booking_id: UUID, response: ParticipantResponse) -> None:
@@ -509,21 +646,21 @@ class BookingService:
         if draft.room_id is not None:
             room = await self._rooms.get_by_id(draft.room_id)
             if room is None:
-                raise NotFound(message='Room not found')
+                raise NotFound(message='Переговорная не найдена.')
 
         equipment = await self._equipment.get_by_ids(draft.equipment_ids)
         if len(equipment) != len(set(draft.equipment_ids)):
-            raise NotFound(message='Some of the requested equipment does not exist')
+            raise NotFound(message='Часть выбранного оборудования не найдена.')
 
         if room is None and not equipment:
             raise NothingToBook
 
         if room is not None and not room.is_active:
-            raise ResourceInactive(message=f'Room {room.name} is not available for booking')
+            raise ResourceInactive(message=f'Переговорная «{room.name}» отключена.')
 
         inactive = next((item for item in equipment if not item.is_active), None)
         if inactive is not None:
-            raise ResourceInactive(message=f'{inactive.name} is not available for booking')
+            raise ResourceInactive(message=f'Оборудование «{inactive.name}» отключено.')
 
         office_id = room.office_id if room is not None else equipment[0].office_id
         if any(item.office_id != office_id for item in equipment):
@@ -535,7 +672,7 @@ class BookingService:
         )
         if fixed_elsewhere is not None:
             raise EquipmentNotMovable(
-                message=f'{fixed_elsewhere.name} is installed in another room and cannot be moved'
+                message=f'Оборудование «{fixed_elsewhere.name}» закреплено за другой переговорной.'
             )
 
         return await self._require_office(office_id), room, equipment
@@ -565,27 +702,43 @@ class BookingService:
         equipment_ids = [item.identifier for item in equipment]
         names = {item.identifier: item.name for item in equipment}
 
+        if not windows:
+            return
+        first = min(start for start, _ in windows)
+        last = max(end for _, end in windows)
+        room_conflicts = (
+            await self._bookings.find_room_conflicts(
+                room.identifier,
+                first,
+                last,
+                exclude_booking_ids=exclude_booking_ids,
+            )
+            if room
+            else []
+        )
+        equipment_conflicts = (
+            await self._booking_equipment.find_conflicts(
+                equipment_ids,
+                first,
+                last,
+                exclude_booking_ids=exclude_booking_ids,
+            )
+            if equipment_ids
+            else []
+        )
         for starts_at, ends_at in windows:
-            if room is not None:
-                conflicts = await self._bookings.find_room_conflicts(
-                    room.identifier,
-                    starts_at,
-                    ends_at,
-                    exclude_booking_ids=exclude_booking_ids,
-                )
-                if conflicts:
-                    raise BookingConflict(message=f'{room.name} is already booked at {starts_at:%d.%m %H:%M} UTC')
-
-            if equipment_ids:
-                busy = await self._booking_equipment.find_conflicts(
-                    equipment_ids,
-                    starts_at,
-                    ends_at,
-                    exclude_booking_ids=exclude_booking_ids,
-                )
-                if busy:
-                    name = names.get(busy[0].equipment_id, 'Equipment')
-                    raise BookingConflict(message=f'{name} is already booked at {starts_at:%d.%m %H:%M} UTC')
+            if room and any(item.starts_at < ends_at and item.ends_at > starts_at for item in room_conflicts):
+                office = await self._require_office(room.office_id)
+                local = starts_at.astimezone(office.zone)
+                raise BookingConflict(message=f'{room.name}: занято {local:%d.%m.%Y %H:%M} ({office.timezone}).')
+            busy = next(
+                (item for item in equipment_conflicts if item.starts_at < ends_at and item.ends_at > starts_at), None
+            )
+            if busy is not None:
+                name = names.get(busy.equipment_id, 'Оборудование')
+                office = await self._require_office(equipment[0].office_id)
+                local = starts_at.astimezone(office.zone)
+                raise BookingConflict(message=f'{name}: занято {local:%d.%m.%Y %H:%M} ({office.timezone}).')
 
     # --------- PARTICIPANTS ---------
     async def _resolve_participants(
@@ -606,7 +759,7 @@ class BookingService:
         if draft.participant_user_ids:
             users = await self._users.get_by_ids(draft.participant_user_ids)
             if len(users) != len(set(draft.participant_user_ids)):
-                raise NotFound(message='Some of the selected users do not exist')
+                raise NotFound(message='Часть выбранных участников не найдена.')
 
             for user in users:
                 resolved.setdefault(user.email, user.identifier)
@@ -686,46 +839,75 @@ class BookingService:
 
         return await self._calendar.create_event(organizer.identifier, draft)
 
-    async def _update_calendar(
-        self,
-        user: User,
-        office: Office,
-        room: Room | None,
-        equipment: list[Equipment],
-        booking: Booking,
-    ) -> None:
-        if booking.google_event_id is None:
-            return
-
-        participants = await self._participants.list_for_bookings([booking.identifier])
+    async def _reschedule_calendar(
+        self, office: Office, room: Room | None, equipment: list[Equipment], previous: Booking, booking: Booking
+    ) -> bool:
+        if not booking.google_event_id:
+            return False
+        original = previous.reschedule_history[0] if previous.reschedule_history else {}
+        old_start = datetime.fromisoformat(original['startsAt']) if original else previous.starts_at
+        old_end = datetime.fromisoformat(original['endsAt']) if original else previous.ends_at
         draft = self._event_draft(
             office=office,
             room=room,
             equipment=equipment,
             booking=booking,
-            attendee_emails=[participant.email for participant in participants],
-            organizer_email=user.email,
+            attendee_emails=[],
+            organizer_email='',
             rrule=None,
         )
+        event_id, synced = await self._calendar.reschedule_event(
+            booking.organizer_id,
+            booking.google_event_id,
+            draft,
+            series=booking.series_id is not None,
+            starts_at=old_start,
+            ends_at=old_end,
+            instance_id=booking.google_instance_id,
+        )
+        if event_id and booking.series_id:
+            booking.google_instance_id = event_id
+        return synced
 
-        await self._calendar.update_event(booking.organizer_id, booking.google_event_id, draft)
+    async def _notify_reschedule(
+        self, office: Office, previous: Booking, booking: Booking, old_room: Room | None, room: Room | None
+    ) -> None:
+        participants = await self._participants.list_for_bookings([booking.identifier])
 
-    async def _withdraw_from_calendar(self, user: User, booking: Booking, *, whole_series: bool) -> None:
+        def when(item):
+            return (
+                f'{item.starts_at.astimezone(office.zone):%d.%m.%Y %H:%M}-'
+                f'{item.ends_at.astimezone(office.zone):%H:%M} ({office.timezone})'
+            )
+
+        for email in dict.fromkeys(item.email for item in participants):
+            try:
+                await self._email.send_booking_rescheduled_email(
+                    user_email=email,
+                    booking_title=booking.title,
+                    previous_when=when(previous),
+                    new_when=when(booking),
+                    previous_room=old_room.name if old_room else 'Только оборудование',
+                    new_room=room.name if room else 'Только оборудование',
+                )
+            except Exception:
+                await logger.awarning('Could not send a reschedule notice', booking_id=str(booking.identifier))
+
+    async def _withdraw_from_calendar(self, user: User, booking: Booking, *, whole_series: bool) -> bool:
+        del user, whole_series
         if booking.google_event_id is None:
-            return
-
-        del user  # Cancellation always acts on the organizer's calendar, even for an admin.
-
-        if booking.series_id is not None and not whole_series:
-            await self._calendar.cancel_occurrence(
+            return False
+        if booking.series_id is not None:
+            if booking.google_instance_id:
+                return await self._calendar.delete_event(booking.organizer_id, booking.google_instance_id)
+            original = booking.reschedule_history[0] if booking.reschedule_history else {}
+            return await self._calendar.cancel_occurrence(
                 booking.organizer_id,
                 booking.google_event_id,
-                booking.starts_at,
-                booking.ends_at,
+                datetime.fromisoformat(original['startsAt']) if original else booking.starts_at,
+                datetime.fromisoformat(original['endsAt']) if original else booking.ends_at,
             )
-            return
-
-        await self._calendar.delete_event(booking.organizer_id, booking.google_event_id)
+        return await self._calendar.delete_event(booking.organizer_id, booking.google_event_id)
 
     @staticmethod
     def _event_draft(  # noqa: PLR0913
@@ -766,22 +948,16 @@ class BookingService:
     async def _require_office(self, office_id: UUID) -> Office:
         office = await self._offices.get_by_id(office_id)
         if office is None:
-            raise NotFound(message='Office not found')
+            raise NotFound(message='Офис не найден.')
 
         if not office.is_active:
-            raise ResourceInactive(message=f'Office {office.name} is not accepting bookings')
+            raise ResourceInactive(message=f'Офис «{office.name}» отключён для бронирования.')
 
         return office
 
     async def _require_booking(self, booking_id: UUID) -> Booking:
         booking = await self._bookings.get_by_id(booking_id)
         if booking is None:
-            raise NotFound(message='Booking not found')
+            raise NotFound(message='Встреча не найдена.')
 
         return booking
-
-    @staticmethod
-    def default_range() -> tuple[datetime, datetime]:
-        """The window "my bookings" shows by default: from now to a month ahead."""
-        now = datetime.now(UTC)
-        return now, now + timedelta(days=30)

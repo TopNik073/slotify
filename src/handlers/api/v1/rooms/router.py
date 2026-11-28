@@ -17,6 +17,7 @@ from src.handlers.api.v1.rooms.models import RoomResponse
 from src.handlers.api.v1.rooms.models import SlotResponse
 from src.handlers.dependencies.auth import get_current_user
 from src.services.booking import BookingService
+from src.services.booking.rules import BookingRules
 
 rooms_router = APIRouter(prefix='/rooms', tags=['rooms'])
 
@@ -52,6 +53,9 @@ async def get_availability(
     return AvailabilityResponse(
         office=availability.office,
         day=availability.day,
+        slot_grid=[
+            {'startsAt': start, 'endsAt': end} for start, end in BookingRules(availability.office).iter_slots(day)
+        ],
         rooms=[
             RoomAvailabilityResponse(
                 room=RoomResponse.model_validate(entry.room),

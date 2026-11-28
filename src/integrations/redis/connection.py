@@ -1,3 +1,4 @@
+from fastapi import Request
 from redis.asyncio import ConnectionPool
 from redis.asyncio import Redis
 
@@ -12,9 +13,9 @@ async def init_redis_pool() -> Redis:
 
 async def close_redis_pool(redis: Redis) -> None:
     """Close Redis connection pool"""
-    await redis.close()
+    await redis.aclose(close_connection_pool=True)
 
 
-async def get_redis() -> Redis:
+async def get_redis(request: Request) -> Redis:
     """Dependency for getting a Redis connection"""
-    return await init_redis_pool()
+    return request.app.state.redis

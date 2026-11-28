@@ -139,9 +139,12 @@ export function showMessage(element, text, kind = 'error') {
 export function describeError(error) {
   if (error instanceof ApiError) {
     if (Array.isArray(error.detail)) {
-      return error.detail.map((item) => `${item.loc?.slice(1).join('.') || 'Запрос'}: ${item.msg}`).join('; ');
+      return error.detail.map((item) => {
+        const labels = { missing: 'Заполните обязательное поле.', string_too_short: 'Слишком короткое значение.', string_too_long: 'Слишком длинное значение.', greater_than_equal: 'Значение меньше допустимого.', less_than_equal: 'Значение больше допустимого.' };
+        return /[А-Яа-яЁё]/.test(item.msg) ? item.msg.replace(/^Value error, /, '') : labels[item.type] || 'Проверьте формат и допустимые значения полей.';
+      }).join('; ');
     }
-    return ERROR_LABELS[error.code] || error.detail || 'Не удалось выполнить запрос';
+    return (typeof error.detail === 'string' && /[А-Яа-яЁё]/.test(error.detail) ? error.detail : null) || ERROR_LABELS[error.code] || 'Не удалось выполнить запрос. Проверьте данные и попробуйте снова.';
   }
   return 'Сервер недоступен, попробуйте позже';
 }
@@ -191,6 +194,22 @@ export function emptyState(title, description, action = '') {
 }
 
 const ERROR_LABELS = {
+  permission_denied: 'Недостаточно прав для этого действия.',
+  not_found: 'Запрашиваемый объект не найден.', conflict: 'Данные конфликтуют с существующими записями.',
+  invalid_token: 'Сессия истекла. Войдите снова.', invalid_session_data: 'Запросите новый код подтверждения.',
+  invalid_session_type: 'Неверный тип подтверждения.', invalid_operation: 'Недопустимая операция.',
+  code_rate_limited: 'Слишком частый запрос кода. Попробуйте позже.',
+  code_attempts_exhausted: 'Код аннулирован после пяти неверных попыток. Запросите новый.',
+  booking_cancelled: 'Встреча уже отменена.', booking_too_far_ahead: 'Дата за пределами горизонта бронирования.',
+  booking_duration_not_allowed: 'Длительность встречи не соответствует правилам офиса.',
+  nothing_to_book: 'Выберите переговорную или оборудование.', resource_inactive: 'Ресурс отключён.',
+  resource_office_mismatch: 'Ресурсы должны относиться к одному офису.', equipment_not_movable: 'Оборудование закреплено за другой комнатой.',
+  recurrence_not_allowed: 'Проверьте настройки повторения встречи.', future_bookings_exist: 'Сначала отмените будущие встречи.',
+  google_auth_failed: 'Не удалось войти через Google.', google_state_mismatch: 'Начните вход через Google заново.',
+  google_calendar_not_connected: 'Подключите Google Календарь.', google_api_error: 'Google временно недоступен.',
+  redis_exception: 'Хранилище сессий временно недоступно.',
+  self_demotion: 'Нельзя снять собственные права администратора.', self_disable: 'Нельзя отключить собственный аккаунт.',
+  self_deletion: 'Нельзя удалить собственный аккаунт.',
   invalid_credentials: 'Проверьте email и пароль.',
   email_exists: 'Аккаунт с этой почтой уже существует. Попробуйте войти.',
   invalid_code: 'Код не подошёл. Проверьте шесть цифр из письма.',

@@ -105,9 +105,8 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
     @staticmethod
     async def get_context(request: Request) -> dict[str, Any]:
         trace_id = str(uuid.uuid4())
-        content_type = request.headers.get('Content-Type', '')
-        body = await request.body()
-        body = 'Not available for multipart/form-data' if 'multipart/form-data' in content_type else body.decode()
+        # Never record arbitrary request bodies or query values: auth data may be malformed,
+        # nested, renamed or supplied through an OAuth callback URL. Log metadata only.
 
         return {
             'trace_id': trace_id,
@@ -116,5 +115,5 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
                 'port': request.client.port,
                 'user-agent': request.headers.get('User-Agent'),
             },
-            'request': {'body': body, 'query': str(request.query_params)},
+            'request': {'query_fields': list(request.query_params.keys())},
         }

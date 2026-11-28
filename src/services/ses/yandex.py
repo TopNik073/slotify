@@ -1,3 +1,4 @@
+import html
 import re
 
 from email.mime.multipart import MIMEMultipart
@@ -113,3 +114,27 @@ class YandexSESService(AbstractEmailService):
                 'Если вы не планируете пользоваться Slotify, это письмо можно проигнорировать.'
             ),
         )
+
+    async def send_booking_rescheduled_email(  # noqa: PLR0913
+        self,
+        *,
+        user_email: str,
+        booking_title: str,
+        previous_when: str,
+        new_when: str,
+        previous_room: str,
+        new_room: str,
+    ) -> None:
+        text = (
+            f'Встреча «{booking_title}» перенесена.\n\n'
+            f'Раньше: {previous_when}, {previous_room}.\n'
+            f'Теперь: {new_when}, {new_room}.\n\n'
+            f'Подробности: {config.PUBLIC_BASE_URL.rstrip("/")}/my-bookings.html'
+        )
+        await self.send_email(
+            user_email, 'Slotify: изменение встречи', f'<pre>{html.escape(text)}</pre>', text_body=text
+        )
+
+    async def send_booking_cancelled_email(self, *, user_email: str, booking_title: str, when: str) -> None:
+        text = f'Встреча «{booking_title}» отменена.\n{when}'
+        await self.send_email(user_email, 'Slotify: отмена встречи', f'<pre>{html.escape(text)}</pre>', text_body=text)

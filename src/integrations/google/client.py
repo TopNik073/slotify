@@ -132,6 +132,7 @@ class GoogleCalendarClient(BaseHTTPClient):
             params={
                 'timeMin': time_min.isoformat(),
                 'timeMax': time_max.isoformat(),
+                'showDeleted': True,
             },
         )
 

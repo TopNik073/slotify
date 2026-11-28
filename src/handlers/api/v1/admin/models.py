@@ -89,3 +89,4 @@ class UserUpdateRequest(APIModel):
     role: UserRole | None = None
     status: UserStatus | None = None
     office_id: UUID | None = None
+    cancel_future_bookings: bool = False

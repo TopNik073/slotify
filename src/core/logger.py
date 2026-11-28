@@ -1,6 +1,7 @@
 import json
 import logging
 
+from functools import lru_cache
 from logging.handlers import RotatingFileHandler
 from typing import Any
 
@@ -34,8 +35,9 @@ def setup_logging(level: int | str) -> None:
     )
 
 
-def get_logger(name: str, level: int | str = config.LOG_LEVEL) -> structlog.BoundLogger:
-    setup_logging(level)
+@lru_cache(maxsize=1)
+def _configure_logging() -> None:
+    setup_logging(config.LOG_LEVEL)
     render_method = structlog.dev.ConsoleRenderer() if config.DEBUG else structlog.processors.JSONRenderer()
     structlog.configure(
         processors=[
@@ -60,6 +62,10 @@ def get_logger(name: str, level: int | str = config.LOG_LEVEL) -> structlog.Boun
         cache_logger_on_first_use=True,
     )
 
+
+def get_logger(name: str, level: int | str = config.LOG_LEVEL) -> structlog.BoundLogger:
+    _configure_logging()
+    logging.getLogger(name).setLevel(level)
     return structlog.get_logger(name)
 
 
@@ -68,18 +74,35 @@ def mask_sensitive_data(
     method_name,
     event_dict: dict[str, Any],
 ) -> dict[str, Any]:
+    sensitive = {
+        'password',
+        'newpassword',
+        'passwordhash',
+        'code',
+        'token',
+        'accesstoken',
+        'refreshtoken',
+        'idtoken',
+        'authorization',
+        'clientsecret',
+        'secret',
+        'state',
+        *(key.replace('_', '').replace('-', '').lower() for key in config.SENSITIVE_DATA),
+    }
+
     def _mask(obj: Any) -> Any:
         if isinstance(obj, dict):
             return {
-                key: _mask(value) if key not in config.SENSITIVE_DATA else '***MASKED***' for key, value in obj.items()
+                key: '***MASKED***' if str(key).replace('_', '').replace('-', '').lower() in sensitive else _mask(value)
+                for key, value in obj.items()
             }
         if isinstance(obj, list):
             return [_mask(item) for item in obj]
-        if isinstance(obj, str) and obj.startswith('{') and obj.endswith('}'):
+        if isinstance(obj, str) and obj.strip().startswith(('{', '[')):
             try:
                 return _mask(json.loads(obj))
             except json.JSONDecodeError:
-                return obj
+                return '[unparsed data omitted]'
         return obj
 
     return _mask(event_dict)

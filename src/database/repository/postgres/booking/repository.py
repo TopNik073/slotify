@@ -1,8 +1,10 @@
+from datetime import UTC
 from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import or_
 from sqlalchemy import select
+from sqlalchemy import update
 
 from src.database.enums import BookingStatus
 from src.database.models import BookingORM
@@ -20,6 +22,74 @@ class BookingRepository(BasePostgresRepository[BookingORM, Booking]):
 
     def model_to_orm(self, model: Booking) -> BookingORM:
         return BookingORM(**orm_kwargs(model))
+
+    async def save_calendar_state(self, booking: Booking) -> Booking:
+        """A slow Google response must never overwrite a newer booking's time, room or history."""
+        values = {'calendar_sync_ok': booking.calendar_sync_ok}
+        if booking.google_event_id:
+            values['google_event_id'] = booking.google_event_id
+        if booking.google_calendar_id:
+            values['google_calendar_id'] = booking.google_calendar_id
+        if booking.google_instance_id:
+            values['google_instance_id'] = booking.google_instance_id
+        statement = (
+            update(BookingORM)
+            .where(
+                BookingORM.id == booking.identifier,
+                BookingORM.starts_at == booking.starts_at,
+                BookingORM.ends_at == booking.ends_at,
+                BookingORM.status == booking.status,
+                BookingORM.room_id.is_not_distinct_from(booking.room_id),
+            )
+            .values(**values)
+        )
+        result = await self._session.execute(statement)
+        if result.rowcount == 0:
+            # The external result belongs to an older revision. Keep the current booking,
+            # but do not claim its calendar is synchronized until it is retried.
+            values['calendar_sync_ok'] = False
+            await self._session.execute(update(BookingORM).where(BookingORM.id == booking.identifier).values(**values))
+        orm = (
+            await self._session.execute(
+                select(BookingORM).where(BookingORM.id == booking.identifier).execution_options(populate_existing=True)
+            )
+        ).scalar_one()
+        return self.orm_to_model(orm)
+
+    async def future_for_organizer(self, user_id: UUID, now: datetime) -> list[Booking]:
+        statement = (
+            select(BookingORM)
+            .where(
+                BookingORM.organizer_id == user_id,
+                BookingORM.status == BookingStatus.active,
+                BookingORM.ends_at > now,
+            )
+            .order_by(BookingORM.starts_at)
+        )
+        return [self.orm_to_model(orm) for orm in (await self._session.execute(statement)).scalars()]
+
+    async def future_for_room(self, room_id: UUID, now: datetime) -> list[Booking]:
+        statement = select(BookingORM).where(
+            BookingORM.room_id == room_id,
+            BookingORM.status == BookingStatus.active,
+            BookingORM.ends_at > now,
+        )
+        return [self.orm_to_model(orm) for orm in (await self._session.execute(statement)).scalars()]
+
+    async def has_unsynced_future(self, *, organizer_id: UUID | None = None, room_id: UUID | None = None) -> bool:
+        if organizer_id is None and room_id is None:
+            raise ValueError('An organizer or room is required')
+        statement = select(BookingORM.id).where(
+            BookingORM.ends_at > datetime.now(UTC),
+            BookingORM.status == BookingStatus.cancelled,
+            BookingORM.google_event_id.is_not(None),
+            BookingORM.calendar_sync_ok.is_(False),
+        )
+        if organizer_id is not None:
+            statement = statement.where(BookingORM.organizer_id == organizer_id)
+        if room_id is not None:
+            statement = statement.where(BookingORM.room_id == room_id)
+        return (await self._session.execute(statement.limit(1))).first() is not None
 
     async def find_room_conflicts(
         self,

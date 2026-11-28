@@ -21,8 +21,10 @@ class UserRepository(BasePostgresRepository[UserORM, User]):
     def model_to_orm(self, model: User) -> UserORM:
         return UserORM(**orm_kwargs(model))
 
-    async def get_by_email(self, email: str) -> User | None:
+    async def get_by_email(self, email: str, *, for_update: bool = False) -> User | None:
         stmt = select(UserORM).where(UserORM.email == email.lower())
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         orm = (await self._session.execute(stmt)).scalar_one_or_none()
         return self.orm_to_model(orm) if orm else None
 
@@ -105,12 +107,13 @@ class UserRepository(BasePostgresRepository[UserORM, User]):
         limit: int = 20,
     ) -> list[User]:
         """Directory lookup used when an organizer picks participants for a booking."""
-        pattern = f'%{query.strip().lower()}%'
+        escaped = query.strip().replace('\\', '\\\\').replace('%', r'\%').replace('_', r'\_')
+        pattern = f'%{escaped}%'
         stmt = (
             select(UserORM)
             .where(
                 UserORM.status != UserStatus.disabled,
-                or_(UserORM.email.ilike(pattern), UserORM.full_name.ilike(pattern)),
+                or_(UserORM.email.ilike(pattern, escape='\\'), UserORM.full_name.ilike(pattern, escape='\\')),
             )
             .order_by(UserORM.full_name.nulls_last(), UserORM.email)
             .limit(limit)

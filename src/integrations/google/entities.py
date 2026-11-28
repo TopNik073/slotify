@@ -69,6 +69,7 @@ class GoogleCalendarEvent(BaseModel):
 
     start: GoogleEventDateTime | None = None
     end: GoogleEventDateTime | None = None
+    original_start_time: GoogleEventDateTime | None = Field(default=None, alias='originalStartTime')
 
     attendees: list[GoogleEventAttendee] = Field(default_factory=list)
     recurrence: list[str] = Field(default_factory=list)

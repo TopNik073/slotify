@@ -21,6 +21,7 @@ class User(BaseModelIdentifiable, PydanticToORMModelMixin, TimestampedModelMixin
 
     google_sub: str | None = None
     avatar_url: str | None = None
+    auth_version: int = 0
 
     @field_validator('email')
     @classmethod

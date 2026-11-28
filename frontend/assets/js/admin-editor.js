@@ -97,6 +97,9 @@ export function createRecordEditor({ me, getOffices, getRooms, onSaved }) {
     if (current.type === 'office' && (payload.opensAt >= payload.closesAt || payload.minBookingMinutes > payload.maxBookingMinutes)) {
       showMessage(message, 'Проверьте часы работы и ограничения длительности брони.'); return;
     }
+    if (current.type === 'user' && payload.status === 'disabled' && current.record.status !== 'disabled') {
+      payload.cancelFutureBookings = window.confirm('Отменить будущие встречи этого сотрудника и уведомить участников?\n«Отмена» — отключить аккаунт, сохранив встречи.');
+    }
     saving = true;
     const controls = [...form.elements];
     const wasDisabled = controls.map((input) => input.disabled);

@@ -1,5 +1,6 @@
 import { api } from '../api.js';
 import { createAutosave } from '../autosave.js';
+import { createRescheduleDialog } from '../reschedule.js';
 import { describeError, emptyState, escapeHtml, formatRange, renderAvatar, renderNav, requireAuth, showMessage } from '../ui.js';
 
 const $ = (id) => document.getElementById(id);
@@ -13,6 +14,13 @@ async function start() {
   const requestedView = new URLSearchParams(location.search).get('view');
   let view = ['upcoming', 'invitations', 'past'].includes(requestedView) ? requestedView : 'upcoming';
   let version = 0;
+  const reschedule = createRescheduleDialog({
+    getOffice: (id) => offices.find((office) => office.id === id),
+    onSaved: async (booking) => {
+      showMessage($('message'), booking.calendarSynced ? 'Встреча перенесена, календарь обновлён.' : 'Встреча перенесена. Google Календарь не обновлён; уведомление участникам отправляется по почте.', booking.calendarSynced ? 'success' : 'info');
+      await loadBookings();
+    },
+  });
   $('fullName').value = me.fullName || '';
   $('profile-email').textContent = me.email;
   renderAvatar($('profile-avatar'), me);
@@ -118,8 +126,14 @@ async function start() {
     const ongoing = booking.status === 'active' && new Date(booking.endsAt) > new Date();
     const organizer = booking.organizerId === me.id;
     const dateParts = (options) => date.toLocaleDateString('ru-RU', { ...options, timeZone });
+    const previous = booking.rescheduleHistory?.at(-1);
+    const moveNote = previous ? `<p class="muted"><span class="tag">Перенесена</span> Раньше: ${formatRange(previous.startsAt, previous.endsAt, timeZone)} · ${escapeHtml(previous.room)}.</p>${booking.calendarSynced ? '' : '<p class="muted">Google Календарь не обновлён.</p>'}` : '';
     const actions = [];
-    if (ongoing && (organizer || me.role === 'admin')) {
+    if (booking.status === 'cancelled' && booking.calendarSyncPending && new Date(booking.startsAt) > new Date() && (organizer || me.role === 'admin')) {
+      actions.push(`<button type="button" class="secondary" data-cancel="${booking.id}">Повторить отмену в календаре</button>`);
+    }
+    if (ongoing && new Date(booking.startsAt) > new Date() && (organizer || me.role === 'admin')) {
+      actions.push(`<button type="button" class="secondary" data-reschedule="${booking.id}">Перенести</button>`);
       actions.push(`<button type="button" class="danger" data-cancel="${booking.id}">Отменить встречу</button>`);
       if (booking.seriesId) actions.push(`<button type="button" class="danger" data-cancel="${booking.id}" data-series="1">Отменить серию</button>`);
     }
@@ -127,12 +141,15 @@ async function start() {
       if (mine(booking).response !== 'accepted') actions.push(`<button type="button" class="secondary" data-respond="${booking.id}" data-answer="accepted">Буду участвовать</button>`);
       if (mine(booking).response !== 'declined') actions.push(`<button type="button" class="secondary" data-respond="${booking.id}" data-answer="declined">Не смогу</button>`);
     }
-    return `<article class="booking-item"><div class="booking-day"><strong>${dateParts({ day: '2-digit' })}</strong><span>${dateParts({ month: 'short' })}</span><br><span>${dateParts({ year: 'numeric' })}</span></div><div><h3 class="booking-title">${escapeHtml(booking.title)}</h3><p class="booking-time">${formatRange(booking.startsAt, booking.endsAt, timeZone)} · ${escapeHtml(timeZone)}</p><p class="muted" style="margin-bottom: 8px">${booking.room ? escapeHtml(booking.room.name) : 'Только оборудование'}${booking.equipment.length ? ` · ${booking.equipment.map((item) => escapeHtml(item.name)).join(', ')}` : ''}</p>${booking.description ? `<p style="font-size: 13px">${escapeHtml(booking.description)}</p>` : ''}<div class="chip-list">${booking.status === 'cancelled' ? '<span class="tag cancelled">Отменена</span>' : ''}${booking.seriesId ? '<span class="tag">Повторяется</span>' : ''}${booking.calendarSynced ? '<span class="tag">Google Calendar</span>' : ''}${booking.participants.map((participant) => `<span class="tag">${escapeHtml(participant.email)} · ${participant.isOrganizer ? 'организатор' : RESPONSES[participant.response] || 'приглашён'}</span>`).join('')}</div>${actions.length ? `<div class="booking-actions">${actions.join('')}</div>` : ''}</div></article>`;
+    return `<article class="booking-item"><div class="booking-day"><strong>${dateParts({ day: '2-digit' })}</strong><span>${dateParts({ month: 'short' })}</span><br><span>${dateParts({ year: 'numeric' })}</span></div><div><h3 class="booking-title">${escapeHtml(booking.title)}</h3><p class="booking-time">${formatRange(booking.startsAt, booking.endsAt, timeZone)} · ${escapeHtml(timeZone)}</p><p class="muted" style="margin-bottom: 8px">${booking.room ? escapeHtml(booking.room.name) : 'Только оборудование'}${booking.equipment.length ? ` · ${booking.equipment.map((item) => escapeHtml(item.name)).join(', ')}` : ''}</p>${moveNote}${booking.description ? `<p style="font-size: 13px">${escapeHtml(booking.description)}</p>` : ''}<div class="chip-list">${booking.status === 'cancelled' ? '<span class="tag cancelled">Отменена</span>' : ''}${booking.seriesId ? '<span class="tag">Повторяется</span>' : ''}${booking.calendarSynced ? '<span class="tag">Google Calendar</span>' : ''}${booking.participants.map((participant) => `<span class="tag">${escapeHtml(participant.email)} · ${participant.isOrganizer ? 'организатор' : RESPONSES[participant.response] || 'приглашён'}</span>`).join('')}</div>${actions.length ? `<div class="booking-actions">${actions.join('')}</div>` : ''}</div></article>`;
   }
   $('bookings').addEventListener('click', async (event) => {
     const button = event.target.closest('button');
     if (!button || button.disabled) return;
-    if (button.dataset.cancel) {
+    if (button.dataset.reschedule) {
+      try { await reschedule.open(bookings.find((booking) => booking.id === button.dataset.reschedule)); }
+      catch (error) { showMessage($('message'), describeError(error)); }
+    } else if (button.dataset.cancel) {
       const wholeSeries = button.dataset.series === '1';
       if (!window.confirm(wholeSeries ? 'Отменить все будущие встречи этой серии?' : 'Отменить эту встречу?')) return;
       button.disabled = true;

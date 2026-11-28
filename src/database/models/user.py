@@ -1,6 +1,7 @@
 from uuid import UUID
 
 from sqlalchemy import ForeignKey
+from sqlalchemy import Integer
 from sqlalchemy import String
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped
@@ -34,3 +35,4 @@ class UserORM(BaseORM, TimestampMixin):
 
     google_sub: Mapped[str | None] = mapped_column(String(255), unique=True, default=None)
     avatar_url: Mapped[str | None] = mapped_column(String(1024), default=None)
+    auth_version: Mapped[int] = mapped_column(Integer, default=0, server_default='0')
