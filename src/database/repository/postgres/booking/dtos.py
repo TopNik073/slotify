@@ -2,6 +2,7 @@ from datetime import UTC
 from datetime import datetime
 from uuid import UUID
 
+from pydantic import Field
 from pydantic import field_validator
 from pydantic import model_validator
 
@@ -28,6 +29,9 @@ class Booking(BaseModelIdentifiable, PydanticToORMModelMixin, TimestampedModelMi
 
     google_event_id: str | None = None
     google_calendar_id: str | None = None
+    google_instance_id: str | None = None
+    calendar_sync_ok: bool | None = None
+    reschedule_history: list[dict] = Field(default_factory=list)
 
     @field_validator('starts_at', 'ends_at', 'cancelled_at')
     @classmethod

@@ -40,13 +40,16 @@ class Recurrence:
         count: int | None = None,
     ):
         if interval < 1:
-            raise RecurrenceNotAllowed(message='Recurrence interval must be at least 1')
+            raise RecurrenceNotAllowed(message='Интервал повторения должен быть не меньше 1.')
+
+        if until is not None and count is not None:
+            raise RecurrenceNotAllowed(message='Укажите либо число повторений, либо дату окончания серии.')
 
         if until is None and count is None:
-            raise RecurrenceNotAllowed(message='A recurring booking needs an end date or a number of repeats')
+            raise RecurrenceNotAllowed(message='Укажите дату окончания серии или число повторений.')
 
         if byweekday and any(day < 1 or day > 7 for day in byweekday):  # noqa: PLR2004
-            raise RecurrenceNotAllowed(message='Weekdays must be ISO weekdays, 1 (Monday) to 7 (Sunday)')
+            raise RecurrenceNotAllowed(message='Дни недели задаются числами от 1 до 7.')
 
         self._office = office
         self._frequency = frequency
@@ -80,10 +83,10 @@ class Recurrence:
         occurrences = list(islice(rule, limit + 1))
 
         if not occurrences:
-            raise RecurrenceNotAllowed(message='This recurrence rule produces no occurrences')
+            raise RecurrenceNotAllowed(message='Выбранное правило не создаёт ни одной встречи.')
 
         if len(occurrences) > limit:
-            raise RecurrenceNotAllowed(message=f'A series may contain at most {limit} occurrences')
+            raise RecurrenceNotAllowed(message=f'Серия может содержать не более {limit} встреч.')
 
         windows: list[tuple[datetime, datetime]] = []
         for occurrence in occurrences:

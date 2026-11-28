@@ -1,5 +1,4 @@
-import random
-import string
+import secrets
 
 from collections.abc import Callable
 from collections.abc import Coroutine
@@ -18,6 +17,7 @@ from pydantic import ValidationError
 from src.core.config import config
 from src.database.enums import UserStatus
 from src.database.repository import BookingParticipantRepository
+from src.database.repository import OfficeRepository
 from src.database.repository import UserRepository
 from src.database.repository.postgres.user.dtos import User
 from src.exceptions import AccountDisabled
@@ -42,13 +42,14 @@ from src.services.ses import YandexSESService
 
 
 class AuthService:
-    def __init__(
+    def __init__(  # noqa: PLR0913, PLR0917
         self,
         users_repository: Annotated[UserRepository, Depends(UserRepository)],
         participant_repository: Annotated[BookingParticipantRepository, Depends(BookingParticipantRepository)],
         email_service: Annotated[YandexSESService, Depends(YandexSESService)],
         redis_cache: Annotated[RedisClient, Depends(RedisClient)],
         jwt_handler: Annotated[JWTHandler, Depends(JWTHandler)],
+        offices: Annotated[OfficeRepository, Depends(OfficeRepository)],
     ):
         self._users_repository = users_repository
         self._participant_repository = participant_repository
@@ -56,6 +57,7 @@ class AuthService:
         self._redis_cache = redis_cache
         self._password_hasher = PasswordHasher()
         self._jwt = jwt_handler
+        self._offices = offices
 
     @staticmethod
     def _assert_password_login_allowed(user: User) -> None:
@@ -79,11 +81,11 @@ class AuthService:
 
     @staticmethod
     def _generate_code() -> str:
-        return ''.join(random.choices(string.digits, k=6))
+        return f'{secrets.randbelow(1_000_000):06d}'
 
     @staticmethod
-    def _get_expires_at(minutes: int = 10) -> datetime:
-        return datetime.now(UTC) + timedelta(minutes=minutes)
+    def _get_expires_at() -> datetime:
+        return datetime.now(UTC) + timedelta(seconds=config.AUTH_CACHE_TTL)
 
     @staticmethod
     def _get_register_redis_key(email: str) -> str:
@@ -96,6 +98,41 @@ class AuthService:
     @staticmethod
     def _get_password_reset_redis_key(email: str) -> str:
         return f'{AuthRedisPrefixes.password_reset_prefix}:{email}'
+
+    async def _reserve_email(self, email: str) -> None:
+        wait = await self._redis_cache.reserve_auth_email(email)
+        if wait:
+            raise ClientError(
+                message=f'Повторный запрос кода доступен через {wait} сек.',
+                code='code_rate_limited',
+                http_code=429,
+            )
+
+    async def _consume_session(self, key: str, code: str, operation: SessionTypes) -> AuthSession:
+        status, data = await self._redis_cache.consume_auth_code(key, code)
+        if status == 'expired':
+            raise SessionExpired
+        if status == 'exhausted':
+            raise ClientError(
+                message='Код аннулирован после 5 неверных попыток. Запросите новый.', code='code_attempts_exhausted'
+            )
+        if status != 'ok':
+            raise InvalidCode
+        try:
+            session = AuthSession.model_validate(data)
+        except ValidationError as exc:
+            raise InvalidSessionData from exc
+        if session.type != operation:
+            raise InvalidSessionType
+        if session.expires_at <= datetime.now(UTC):
+            raise SessionExpired
+        return session
+
+    async def _validate_office(self, office_id: UUID | None) -> None:
+        if office_id is not None:
+            office = await self._offices.get_by_id(office_id)
+            if office is None or not office.is_active:
+                raise NotFound(message='Выбранный офис не найден или отключён.')
 
     # --------- REGISTER ---------
     async def start_registration(
@@ -121,7 +158,8 @@ class AuthService:
             if existing.status is not UserStatus.invited:
                 raise EmailAlreadyExists
 
-        await self._redis_cache.delete(redis_key)
+        await self._validate_office(office_id)
+        await self._reserve_email(email)
 
         hashed_password = self._password_hasher.hash(password)
         code = self._generate_code()
@@ -145,27 +183,12 @@ class AuthService:
         code: str,
     ) -> JWTTokens:
         redis_key = self._get_register_redis_key(email)
-        data = await self._redis_cache.get(redis_key)
-        if not data:
-            raise SessionExpired
-
+        session = await self._consume_session(redis_key, code, SessionTypes.register)
         try:
-            session = AuthSession.model_validate(data)
-        except ValidationError as exc:
-            raise InvalidSessionData from exc
-
-        if session.type != SessionTypes.register:
-            raise InvalidSessionType
-
-        if session.code != code:
-            raise InvalidCode
-
-        if not self._password_hasher.verify(session.password, password):
-            raise InvalidCredentials
-
-        if session.expires_at < datetime.now(UTC):
-            await self._redis_cache.delete(redis_key)
-            raise ClientError(message='Code expired', code='code_expired')
+            self._password_hasher.verify(session.password, password)
+        except Exception as exc:
+            raise InvalidCredentials from exc
+        await self._validate_office(session.office_id)
 
         existing = await self._users_repository.get_by_email(email=email)
 
@@ -191,7 +214,6 @@ class AuthService:
         # Attach any invitation that was addressed to this email before the account existed.
         await self._participant_repository.link_user_by_email(user.email, user.identifier)
 
-        await self._redis_cache.delete(redis_key)
         return await self._create_tokens(user.identifier)
 
     # --------- LOGIN ---------
@@ -212,7 +234,7 @@ class AuthService:
         except Exception as exc:
             raise InvalidCredentials from exc
 
-        await self._redis_cache.delete(redis_key)
+        await self._reserve_email(email)
 
         code = self._generate_code()
         session = AuthSession(
@@ -231,24 +253,7 @@ class AuthService:
         code: str,
     ) -> JWTTokens:
         redis_key = self._get_login_redis_key(email)
-        data = await self._redis_cache.get(redis_key)
-        if not data:
-            raise SessionExpired
-
-        try:
-            session = AuthSession.model_validate(data)
-        except ValidationError as exc:
-            raise InvalidSessionData from exc
-
-        if session.type != SessionTypes.login:
-            raise InvalidSessionType
-
-        if session.code != code:
-            raise InvalidCode
-
-        if session.expires_at < datetime.now(UTC):
-            await self._redis_cache.delete(redis_key)
-            raise SessionExpired
+        await self._consume_session(redis_key, code, SessionTypes.login)
 
         user = await self._users_repository.get_by_email(email=email)
         if not user:
@@ -261,7 +266,6 @@ class AuthService:
         except Exception as exc:
             raise InvalidCredentials from exc
 
-        await self._redis_cache.delete(redis_key)
         return await self._create_tokens(user.identifier)
 
     # --------- RESET PASSWORD ---------
@@ -271,16 +275,12 @@ class AuthService:
         new_password: str,
     ) -> None:
         redis_key = self._get_password_reset_redis_key(email)
-        user = await self._users_repository.get_by_email(email=email)
-        if not user:
-            raise NotFound(message='User with this email not found')
-
-        if user.status is UserStatus.disabled:
-            raise AccountDisabled
-
-        await self._redis_cache.delete(redis_key)
-
+        await self._reserve_email(email)
         new_hashed = self._password_hasher.hash(new_password)
+        user = await self._users_repository.get_by_email(email=email)
+        # Match the success response for unknown/disabled addresses; never disclose membership.
+        if user is None or user.status is UserStatus.disabled:
+            return
         code = self._generate_code()
 
         session = AuthSession(
@@ -300,31 +300,15 @@ class AuthService:
         code: str,
     ) -> JWTTokens:
         redis_key = self._get_password_reset_redis_key(email)
-        data = await self._redis_cache.get(redis_key)
-        if not data:
-            raise SessionExpired
-
+        session = await self._consume_session(redis_key, code, SessionTypes.reset_password)
         try:
-            session = AuthSession.model_validate(data)
-        except ValidationError as exc:
-            raise InvalidSessionData from exc
-
-        if session.type != SessionTypes.reset_password:
-            raise InvalidSessionType
-
-        if session.code != code:
-            raise InvalidCode
-
-        if not self._password_hasher.verify(session.password, password):
+            self._password_hasher.verify(session.password, password)
+        except Exception as exc:
+            raise InvalidCredentials from exc
+        user = await self._users_repository.get_by_email(email=email, for_update=True)
+        if user is None or user.status is UserStatus.disabled:
             raise InvalidCredentials
-
-        if session.expires_at < datetime.now(UTC):
-            await self._redis_cache.delete(redis_key)
-            raise SessionExpired
-
-        user = await self._users_repository.get_by_email(email=email)
-        if not user:
-            raise NotFound(message='User not found')
+        user.auth_version += 1
 
         user.password_hash = session.password
 
@@ -336,7 +320,6 @@ class AuthService:
 
         await self._users_repository.update(user)
 
-        await self._redis_cache.delete(redis_key)
         return await self._create_tokens(user.identifier)
 
     # --------- TWO-FACTOR DISPATCHER ---------
@@ -360,45 +343,32 @@ class AuthService:
 
     # --------- TOKENS ---------
     async def _create_tokens(self, user_id: UUID) -> JWTTokens:
-        access_token, access_exp = self._jwt.get_access_token(user_id=user_id)
-        refresh_token, refresh_exp = self._jwt.get_refresh_token(user_id=user_id)
+        user = await self._users_repository.get_by_id(user_id)
+        if user is None or not user.can_log_in:
+            raise InvalidToken
+        access_token, access_exp = self._jwt.get_access_token(user_id=user_id, auth_version=user.auth_version)
+        refresh_token, refresh_exp = self._jwt.get_refresh_token(user_id=user_id, auth_version=user.auth_version)
         return JWTTokens(
             access=JWTToken(token=access_token, expires_at=access_exp),
             refresh=JWTToken(token=refresh_token, expires_at=refresh_exp),
         )
 
     async def refresh_tokens(self, refresh_token: str) -> JWTTokens:
-        try:
-            payload = self._jwt.decode_token(refresh_token)
-            if payload.get('type') != 'refresh':
-                raise InvalidToken
-
-            if self._jwt.is_token_expired(refresh_token):
-                raise InvalidToken
-
-            user_id = payload.get('sub')
-            if not user_id:
-                raise InvalidToken
-
-            return await self._create_tokens(UUID(user_id))
-        except Exception as exc:
-            raise InvalidToken from exc
+        user, _, token_type = await self.verify_token(refresh_token)
+        if token_type != 'refresh':
+            raise InvalidToken
+        return await self._create_tokens(user.identifier)
 
     async def verify_token(self, token: str) -> tuple[User, datetime, str]:
+        payload = self._jwt.decode_token(token)
         try:
-            payload = self._jwt.decode_token(token)
-            if not payload or 'sub' not in payload:
-                raise InvalidToken
-
-            if self._jwt.is_token_expired(token):
-                raise InvalidToken
-
-            user_id = payload['sub']
-            user = await self._users_repository.get_by_id(UUID(user_id))
-            if not user:
-                raise NotFound(message='User not found')
-
+            user_id = UUID(payload['sub'])
             expiration = self._jwt.get_token_expiration(token)
-            return user, expiration, payload.get('type', 'access')
-        except Exception as exc:
+        except (KeyError, ValueError, TypeError, OverflowError) as exc:
             raise InvalidToken from exc
+        if expiration <= datetime.now(UTC):
+            raise InvalidToken
+        user = await self._users_repository.get_by_id(user_id)
+        if user is None or not user.can_log_in or payload.get('ver', 0) != user.auth_version:
+            raise InvalidToken
+        return user, expiration, payload.get('type', 'access')

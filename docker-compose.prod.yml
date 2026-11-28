@@ -11,12 +11,12 @@ services:
       - DB_HOST=db
       - REDIS_HOST=redis
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       - db
       - redis
     volumes:
-      - app_logs:/app/logs
+      - app_logs:/app_dir/logs
     networks:
       - app_network
     extra_hosts:
@@ -32,7 +32,7 @@ services:
       - POSTGRES_USER=${DB_USER}
       - POSTGRES_PASSWORD=${DB_PASS}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     networks:
@@ -49,7 +49,7 @@ services:
     container_name: slotify-redis
     command: redis-server --requirepass ${REDIS_PASSWORD}
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     networks:

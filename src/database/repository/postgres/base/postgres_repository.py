@@ -45,7 +45,7 @@ class BasePostgresRepository(
 
     def __init__(
         self,
-        session: Annotated[AsyncSession, Depends(get_session)],
+        session: Annotated[AsyncSession, Depends(get_session, scope='function')],
     ) -> None:
         self._session = session
 
@@ -70,6 +70,17 @@ class BasePostgresRepository(
 
         result = await self._session.execute(stmt)
         return [self.orm_to_model(orm) for orm in result.scalars().all() if orm is not None]
+
+    async def get_for_update(self, _id: UUID) -> ModelType | None:
+        """Serialize edits/deletions; FK checks wait for this lock when creating bookings."""
+        result = await self._session.execute(
+            select(self._orm_class)
+            .where(self._orm_class.id == _id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        orm = result.scalar_one_or_none()
+        return self.orm_to_model(orm) if orm else None
 
     async def create(self, entity: ModelType) -> ModelType:
         """

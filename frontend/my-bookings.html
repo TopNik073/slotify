@@ -28,6 +28,21 @@
         </aside>
       </div>
     </main>
+    <dialog class="drawer" id="reschedule-dialog" aria-labelledby="reschedule-title">
+      <form id="reschedule-form" class="drawer-body" style="padding-top: 26px">
+        <div class="section-heading"><h2 id="reschedule-title">Перенести встречу</h2><button type="button" class="secondary icon-button" data-close-reschedule aria-label="Закрыть">×</button></div>
+        <p id="reschedule-caption" class="muted"></p>
+        <p id="reschedule-series" class="muted" hidden>Изменится только эта встреча серии. Остальные встречи останутся на своих местах.</p>
+        <div class="message" id="reschedule-message" role="alert" hidden></div>
+        <div class="field"><label for="reschedule-day">Дата по времени офиса</label><input type="date" id="reschedule-day" required /></div>
+        <div class="field"><label for="reschedule-start">Начало</label><select id="reschedule-start" required></select></div>
+        <div class="field"><label for="reschedule-end">Окончание</label><select id="reschedule-end" required></select></div>
+        <div class="field"><label for="reschedule-room">Свободная переговорная</label><select id="reschedule-room"></select></div>
+        <fieldset class="field" id="reschedule-equipment" hidden><legend>Недоступное оборудование</legend><p class="muted">Отметьте оборудование, которое нужно исключить, или выберите другое время.</p><div id="reschedule-equipment-list"></div></fieldset>
+        <button type="submit" id="reschedule-submit" disabled>Сохранить перенос</button>
+        <button type="button" class="secondary" data-close-reschedule>Отмена</button>
+      </form>
+    </dialog>
     <script type="module" src="/assets/js/pages/my-bookings.js"></script>
   </body>
 </html>

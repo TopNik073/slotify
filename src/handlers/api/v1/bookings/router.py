@@ -5,8 +5,10 @@ from fastapi import APIRouter
 from fastapi import Depends
 from fastapi import Query
 from pydantic import AwareDatetime
+from pydantic import Field
 
 from src.database.repository import User
+from src.handlers.api.models import APIModel
 from src.handlers.api.v1.bookings.models import BookingListResponse
 from src.handlers.api.v1.bookings.models import BookingResponse
 from src.handlers.api.v1.bookings.models import CancelBookingResponse
@@ -14,6 +16,7 @@ from src.handlers.api.v1.bookings.models import CreateBookingRequest
 from src.handlers.api.v1.bookings.models import CreateBookingResponse
 from src.handlers.api.v1.bookings.models import RescheduleBookingRequest
 from src.handlers.api.v1.bookings.models import RespondToBookingRequest
+from src.handlers.api.v1.rooms.models import RoomResponse
 from src.handlers.dependencies.auth import get_current_user
 from src.services.booking import BookingDraft
 from src.services.booking import BookingService
@@ -91,9 +94,43 @@ async def reschedule_booking(
     user: Annotated[User, Depends(get_current_user)],
     service: Annotated[BookingService, Depends()],
 ) -> BookingResponse:
-    details = await service.reschedule(user, booking_id, payload.starts_at, payload.ends_at)
+    details = await service.reschedule(
+        user,
+        booking_id,
+        payload.starts_at,
+        payload.ends_at,
+        room_id=payload.room_id,
+        drop_equipment_ids=payload.drop_equipment_ids,
+    )
 
     return BookingResponse.from_details(details)
+
+
+class EquipmentIssue(APIModel):
+    id: UUID
+    name: str
+    reason: str
+
+
+class RescheduleOptionsResponse(APIModel):
+    rooms: list[RoomResponse]
+    unavailable_equipment: list[EquipmentIssue] = Field(default_factory=list)
+
+
+@bookings_router.get('/{booking_id}/reschedule-options', response_model=RescheduleOptionsResponse)
+async def reschedule_options(  # noqa: PLR0913, PLR0917
+    booking_id: UUID,
+    user: Annotated[User, Depends(get_current_user)],
+    service: Annotated[BookingService, Depends()],
+    starts_at: Annotated[AwareDatetime, Query(alias='startsAt')],
+    ends_at: Annotated[AwareDatetime, Query(alias='endsAt')],
+    room_id: Annotated[UUID | None, Query(alias='roomId')] = None,
+) -> RescheduleOptionsResponse:
+    result = await service.reschedule_options(user, booking_id, starts_at, ends_at, room_id)
+    return RescheduleOptionsResponse(
+        rooms=[RoomResponse.model_validate(room) for room in result['rooms']],
+        unavailable_equipment=result['unavailable_equipment'],
+    )
 
 
 @bookings_router.delete('/{booking_id}', response_model=CancelBookingResponse)

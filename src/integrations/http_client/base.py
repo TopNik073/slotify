@@ -76,7 +76,6 @@ class BaseHTTPClient:
                 method=method,
                 url=url,
                 status=response.status_code,
-                body=response.text[:2000],
             )
             raise HTTPClientError(
                 message=f'{method} {url} returned {response.status_code}',

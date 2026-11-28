@@ -344,7 +344,8 @@ if (me) {
         await reloadUsers();
       }
     } else if (dataset.status) {
-      if (await guard(() => api.admin.updateUser(dataset.status, { status: value }), 'Статус обновлён')) {
+      const cancelFutureBookings = value === 'disabled' && window.confirm('Отменить будущие встречи сотрудника и уведомить участников?\n«Отмена» — отключить аккаунт, сохранив встречи.');
+      if (await guard(() => api.admin.updateUser(dataset.status, { status: value, cancelFutureBookings }), 'Статус обновлён')) {
         await reloadUsers();
       }
     }

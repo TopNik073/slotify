@@ -1,9 +1,12 @@
+from datetime import UTC
+from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter
 from fastapi import Depends
 
+from src.database.repository import BookingRepository
 from src.database.repository import OfficeRepository
 from src.database.repository import Room
 from src.database.repository import RoomRepository
@@ -58,6 +61,7 @@ async def update_room(
 async def delete_room(
     room_id: UUID,
     rooms: Annotated[RoomRepository, Depends()],
+    bookings: Annotated[BookingRepository, Depends()],
 ) -> None:
     """
     Deletes the room and its bookings.
@@ -65,5 +69,14 @@ async def delete_room(
     Equipment installed in it is not deleted, only detached, since the hardware outlives the
     room record.
     """
+    if await rooms.get_for_update(room_id) is None:
+        raise NotFound(message='Переговорная не найдена.')
+
+    if await bookings.future_for_room(room_id, datetime.now(UTC)) or await bookings.has_unsynced_future(
+        room_id=room_id
+    ):
+        raise Conflict(
+            message='Сначала отмените будущие и текущие встречи в этой переговорной.', code='future_bookings_exist'
+        )
     if not await rooms.delete(room_id):
         raise NotFound(message='Room not found')

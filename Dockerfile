@@ -5,7 +5,7 @@ ENV PYTHONFAULTHANDLER=1 \
     PIP_DEFAULT_TIMEOUT=100 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_NO_CACHE_DIR=1 \
-    PYTHONPATH=/app_dir/src
+    PYTHONPATH=/app_dir
 RUN apt-get update && \
     apt-get install --yes --no-install-recommends netcat-openbsd && \
     rm -rf /var/lib/apt/lists/*
@@ -22,7 +22,6 @@ FROM base AS final
 ARG APP_VERSION=unknown
 ENV APP_VERSION=${APP_VERSION}
 
-RUN pip install --upgrade "uv>=0.6,<1.0"
 COPY --from=builder /app_dir/.venv ./.venv
 COPY src/ ./src
 COPY frontend/ ./frontend
@@ -30,6 +29,6 @@ COPY alembic.ini ./
 COPY alembic/ ./alembic/
 
 # Run migrations and start the application
-CMD while ! nc -z db 5432; do sleep 0.1; done && \
+CMD while ! nc -z "${DB_HOST:-db}" "${DB_PORT:-5432}"; do sleep 0.1; done && \
     ./.venv/bin/alembic upgrade head && \
     ./.venv/bin/python -m src

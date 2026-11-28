@@ -3,6 +3,7 @@ from pathlib import Path
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings
 from pydantic_settings import SettingsConfigDict
+from sqlalchemy.engine import URL
 
 from src.core.models import GoogleCredentialsModel
 
@@ -38,14 +39,24 @@ class Config(BaseSettings):
 
     @property
     def POSTGRES_URL(self) -> str:
-        return f'postgresql+asyncpg://{self.DB_USER}:{self.DB_PASS}@{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}'
+        return URL.create(
+            'postgresql+asyncpg',
+            username=self.DB_USER,
+            password=self.DB_PASS,
+            host=self.DB_HOST,
+            port=int(self.DB_PORT),
+            database=self.DB_NAME,
+        ).render_as_string(hide_password=False)
 
     REDIS_HOST: str
     REDIS_PORT: int
     REDIS_DB: int = 0
     REDIS_PASSWORD: str | None = None
     DEFAULT_CACHE_TTL: int | None = 30
-    AUTH_CACHE_TTL: int | None = 600
+    AUTH_CACHE_TTL: int = 600
+    AUTH_CODE_ATTEMPTS: int = 5
+    AUTH_CODE_COOLDOWN: int = 60
+    AUTH_CODE_HOURLY_LIMIT: int = 5
 
     @property
     def REDIS_URL(self) -> str:
@@ -76,7 +87,7 @@ class Config(BaseSettings):
     JWT_SECRET: SecretStr
     JWT_ALGORITHM: str = 'HS256'
     ACCESS_TOKEN_EXP: int = 60 * 30
-    REFRESH_TOKEN_EXP: int = 60 * 30 * 24 * 60
+    REFRESH_TOKEN_EXP: int = 30 * 24 * 60 * 60
 
     # Fernet key used to encrypt third-party OAuth tokens at rest.
     # Generate with: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"

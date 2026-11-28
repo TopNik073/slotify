@@ -121,9 +121,10 @@ class CalendarService:
                 (
                     instance
                     for instance in instances
-                    if instance.start
-                    and instance.start.date_time
-                    and instance.start.date_time.astimezone(UTC) == starts_at.astimezone(UTC)
+                    if any(
+                        moment and moment.date_time and moment.date_time.astimezone(UTC) == starts_at.astimezone(UTC)
+                        for moment in (instance.original_start_time, instance.start)
+                    )
                 ),
                 None,
             )
@@ -135,6 +136,8 @@ class CalendarService:
                 )
                 return False
 
+            if target.status == 'cancelled':
+                return True
             await self._client.update_event(token, target.id, {'status': 'cancelled'})
         except GoogleApiError as exc:
             await logger.aerror(
@@ -145,6 +148,56 @@ class CalendarService:
             return False
 
         return True
+
+    async def reschedule_event(  # noqa: PLR0913
+        self,
+        organizer_id: UUID,
+        event_id: str,
+        draft: CalendarEventDraft,
+        *,
+        series: bool,
+        starts_at: datetime,
+        ends_at: datetime,
+        instance_id: str | None = None,
+    ) -> tuple[str | None, bool]:
+        """Move only the selected occurrence; leave guest responses and the master untouched."""
+        token = await self._access_token(organizer_id)
+        if token is None:
+            return None, False
+        target_id = instance_id or (None if series else event_id)
+        try:
+            if series and instance_id is None:
+                instances = await self._client.list_instances(
+                    token,
+                    event_id,
+                    time_min=starts_at - timedelta(minutes=1),
+                    time_max=ends_at + timedelta(minutes=1),
+                )
+                target = next(
+                    (
+                        item
+                        for item in instances
+                        if item.status != 'cancelled'
+                        and any(
+                            moment
+                            and moment.date_time
+                            and moment.date_time.astimezone(UTC) == starts_at.astimezone(UTC)
+                            for moment in (item.original_start_time, item.start)
+                        )
+                    ),
+                    None,
+                )
+                if target is None:
+                    return None, False
+                target_id = target.id
+            payload = draft.to_google_payload(include_id=False)
+            # Patching attendees without their responseStatus would reset their RSVP.
+            patch = {key: payload[key] for key in ('start', 'end', 'location', 'description') if key in payload}
+            await self._client.update_event(token, target_id, patch)
+            return target_id, True
+        except GoogleApiError as exc:
+            await logger.awarning('Could not reschedule Google event', event_id=event_id, error=exc.message)
+            return target_id, False
 
     async def delete_event(self, organizer_id: UUID, event_id: str) -> bool:
         token = await self._access_token(organizer_id)

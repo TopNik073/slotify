@@ -1,6 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
+from sqlalchemy import Boolean
 from sqlalchemy import CheckConstraint
 from sqlalchemy import DateTime
 from sqlalchemy import ForeignKey
@@ -8,6 +9,7 @@ from sqlalchemy import String
 from sqlalchemy import Text
 from sqlalchemy import func
 from sqlalchemy import literal_column
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.dialects.postgresql import ExcludeConstraint
 from sqlalchemy.orm import Mapped
@@ -82,3 +84,6 @@ class BookingORM(BaseORM, TimestampMixin):
 
     google_event_id: Mapped[str | None] = mapped_column(String(1024), default=None)
     google_calendar_id: Mapped[str | None] = mapped_column(String(320), default=None)
+    google_instance_id: Mapped[str | None] = mapped_column(String(1024), default=None)
+    calendar_sync_ok: Mapped[bool | None] = mapped_column(Boolean, default=None)
+    reschedule_history: Mapped[list[dict]] = mapped_column(JSONB, default=list, server_default='[]')

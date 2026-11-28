@@ -15,4 +15,7 @@ if __name__ == '__main__':
         middlewares=MIDDLEWARES,
     )
 
-    uvicorn.run(app.app, host=config.APP_HOST, port=config.APP_PORT, log_level='critical')
+    # Request metadata is logged by our middleware without sensitive OAuth query values.
+    uvicorn.run(
+        app.app, host=config.APP_HOST, port=config.APP_PORT, log_level=config.LOG_LEVEL.lower(), access_log=False
+    )

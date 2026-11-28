@@ -1,9 +1,12 @@
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import AwareDatetime
+from pydantic import ConfigDict
 from pydantic import EmailStr
 from pydantic import Field
+from pydantic import model_validator
 
 from src.database.enums import BookingStatus
 from src.database.enums import ParticipantResponse
@@ -23,6 +26,12 @@ class RecurrenceRequest(APIModel):
 
     until: AwareDatetime | None = None
     count: int | None = Field(default=None, ge=2)
+
+    @model_validator(mode='after')
+    def validate_end(self) -> 'RecurrenceRequest':
+        if self.count is not None and self.until is not None:
+            raise ValueError('Укажите либо число повторений, либо дату окончания серии.')
+        return self
 
 
 class CreateBookingRequest(APIModel):
@@ -44,8 +53,12 @@ class CreateBookingRequest(APIModel):
 
 
 class RescheduleBookingRequest(APIModel):
+    model_config = ConfigDict(extra='forbid')
+    scope: Literal['single'] = 'single'
     starts_at: AwareDatetime
     ends_at: AwareDatetime
+    room_id: UUID | None = None
+    drop_equipment_ids: list[UUID] = Field(default_factory=list)
 
 
 class RespondToBookingRequest(APIModel):
@@ -77,6 +90,8 @@ class BookingResponse(APIModel):
     participants: list[ParticipantResponseModel] = Field(default_factory=list)
 
     calendar_synced: bool = False
+    calendar_sync_pending: bool = False
+    reschedule_history: list[dict] = Field(default_factory=list)
 
     @classmethod
     def from_details(cls, details: BookingDetails) -> 'BookingResponse':
@@ -96,6 +111,8 @@ class BookingResponse(APIModel):
             equipment=[EquipmentResponse.model_validate(item) for item in details.equipment],
             participants=[ParticipantResponseModel.model_validate(participant) for participant in details.participants],
             calendar_synced=details.calendar_synced,
+            calendar_sync_pending=booking.google_event_id is not None and booking.calendar_sync_ok is False,
+            reschedule_history=booking.reschedule_history,
         )
 
 
