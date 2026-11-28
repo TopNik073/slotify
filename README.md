@@ -254,21 +254,3 @@ docker stop slotify-test-db slotify-test-redis
 Без `TEST_REDIS_URL` используется тестовый адаптер памяти; настоящие Lua-скрипты
 в этом режиме не выполняются. Для полного локального прогона задайте обе переменные,
 как в примере выше. Автоматический запуск этих тестов в CI намеренно не добавлен.
-
-Для браузерной проверки нужны Node.js 22+, отдельный Chrome и статический сервер:
-
-```bash
-uv run python -m http.server 8027 --bind 127.0.0.1 --directory frontend
-# В отдельном терминале на macOS:
-"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
-  --headless --no-first-run --no-default-browser-check \
-  --remote-debugging-port=9237 --user-data-dir=/tmp/slotify-review-browser about:blank
-# В третьем терминале:
-node tests/browser_reschedule.mjs
-```
-
-В браузерной проверке все API-ответы тестовые. Проверяются часовой пояс офиса при
-другом поясе браузера, оборудование, конфликт и повторная попытка, история, экран
-320 px, бронь только оборудования и запрет сохранения при сбое проверки доступности.
-
-Решения по запросу ЗИ-01 и всем 30 замечаниям: [REPORT.md](REPORT.md).
